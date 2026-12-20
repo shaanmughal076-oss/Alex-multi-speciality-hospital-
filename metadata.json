@@ -1,0 +1,6 @@
+{
+  "name": "Alex Multi-Speciality Hospital",
+  "description": "Alex Multi-Speciality Hospital in Village Sorkha, Sector 115, Noida — 24x7 Emergency Care, Specialist Consultation, Operations, ICU, Lab, and Pharmacy.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

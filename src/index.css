@@ -1,0 +1,112 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Cormorant Garamond', Georgia, serif;
+    --font-sans: 'Manrope', system-ui, -apple-system, sans-serif;
+    --bg-obsidian: #04070d;
+    --bg-navy: #081121;
+    --bg-surface: #0b1629;
+    --line-subtle: rgba(148, 163, 184, 0.14);
+    --line-strong: rgba(148, 163, 184, 0.28);
+    --text-primary: #f4f7fb;
+    --text-secondary: #9fb0c7;
+    --accent-sapphire: #3b82f6;
+    --accent-ice: #93c5fd;
+  }
+
+  html {
+    background-color: var(--bg-obsidian);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    overflow-x: clip;
+  }
+
+  body {
+    background-color: var(--bg-obsidian);
+    color: var(--text-primary);
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-body {
+  font-family: var(--font-sans);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle atmospheric highlight without darkening hospital photography */
+.cinema-radial {
+  background:
+    radial-gradient(ellipse 60% 48% at 76% 48%, rgba(59, 130, 246, 0.14), transparent 68%);
+}
+
+.hero-scrim {
+  background:
+    linear-gradient(95deg, rgba(4, 7, 13, 0.56) 0%, rgba(4, 7, 13, 0.18) 46%, rgba(4, 7, 13, 0.08) 100%),
+    linear-gradient(180deg, rgba(4, 7, 13, 0.34) 0%, rgba(4, 7, 13, 0) 28%, rgba(4, 7, 13, 0.58) 100%);
+}
+
+/* Custom sleek dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #04070d;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.24);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: max(0.5rem, env(safe-area-inset-top));
+}
+
+/* Subtle line-mask helper for GSAP text reveals */
+.reveal-mask {
+  overflow: hidden;
+  display: block;
+}
+
+.headline-balance {
+  text-wrap: balance;
+}
+
+/* Ensure reduced motion immediately reveals content cleanly */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

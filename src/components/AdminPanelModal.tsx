@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, Lock, LogOut, Trash2, Upload, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowLeft, CheckCircle2, Lock, LogOut, Trash2, Upload, X } from 'lucide-react';
 import {
   ADMIN_SLOT_GROUPS,
   ALLOWED_ACCEPT_ATTR,
@@ -31,7 +31,34 @@ interface PendingUpload {
   roomCategory: string;
 }
 
-const TOKEN_STORAGE_KEY = 'alex_hospital_admin_token';
+type AuthView = 'login' | 'setup' | 'forgot' | 'reset';
+
+interface AuthSessionPayload {
+  authenticated?: boolean;
+  setupRequired?: boolean;
+  envPasswordConfigured?: boolean;
+  adminEmailConfigured?: boolean;
+  emailDeliveryConfigured?: boolean;
+  token?: string;
+  error?: string;
+  message?: string;
+  ok?: boolean;
+}
+
+const BACKEND_MISSING_MESSAGE =
+  'Admin API is not running on this host. Make sure the server is deployed and ADMIN_PASSWORD is set in Environment Variables.';
+
+async function parseJsonSafe<T>(res: Response): Promise<T | null> {
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    return null;
+  }
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) {
@@ -46,10 +73,22 @@ export function AdminPanelModal({
   manifest,
   onManifestChange,
 }: AdminPanelModalProps) {
+  const authTokenRef = useRef<string | null>(null);
   const [authenticated, setAuthenticated] = useState(false);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  const [authView, setAuthView] = useState<AuthView>('login');
+  const [envPasswordConfigured, setEnvPasswordConfigured] = useState(false);
+  const [emailDeliveryConfigured, setEmailDeliveryConfigured] = useState(false);
+  const [backendUnavailable, setBackendUnavailable] = useState(false);
+
   const [password, setPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const [pending, setPending] = useState<PendingUpload | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -57,9 +96,14 @@ export function AdminPanelModal({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const getAuthHeader = (): Record<string, string> => {
-    const token = sessionStorage.getItem(TOKEN_STORAGE_KEY);
-    return token ? { Authorization: `Bearer ${token}` } : {};
+  const getAuthHeaders = (): Record<string, string> => {
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+    if (authTokenRef.current) {
+      headers.Authorization = `Bearer ${authTokenRef.current}`;
+    }
+    return headers;
   };
 
   useEffect(() => {
@@ -67,19 +111,38 @@ export function AdminPanelModal({
     let active = true;
     setCheckingAuth(true);
     setAuthError(null);
+    setAuthNotice(null);
     setErrorMessage(null);
     setStatusMessage(null);
+    setBackendUnavailable(false);
 
     fetch('/api/admin/session', {
-      headers: getAuthHeader(),
+      headers: getAuthHeaders(),
       credentials: 'include',
     })
-      .then((res) => res.json())
-      .then((data: { authenticated?: boolean }) => {
-        if (active) setAuthenticated(Boolean(data.authenticated));
+      .then(async (res) => {
+        const data = await parseJsonSafe<AuthSessionPayload>(res);
+        if (!active) return;
+        if (!data) {
+          setBackendUnavailable(true);
+          setAuthenticated(false);
+          setAuthError(BACKEND_MISSING_MESSAGE);
+          return;
+        }
+        setEnvPasswordConfigured(Boolean(data.envPasswordConfigured));
+        setEmailDeliveryConfigured(Boolean(data.emailDeliveryConfigured));
+        const isAuthed = Boolean(data.authenticated);
+        setAuthenticated(isAuthed);
+        if (!isAuthed) {
+          setAuthView(data.setupRequired ? 'setup' : 'login');
+        }
       })
       .catch(() => {
-        if (active) setAuthenticated(false);
+        if (active) {
+          setAuthenticated(false);
+          setBackendUnavailable(true);
+          setAuthError('Unable to reach server. Please check your connection.');
+        }
       })
       .finally(() => {
         if (active) setCheckingAuth(false);
@@ -101,43 +164,208 @@ export function AdminPanelModal({
 
   if (!open) return null;
 
+  const applySessionFlags = (data: AuthSessionPayload) => {
+    if (typeof data.envPasswordConfigured === 'boolean') {
+      setEnvPasswordConfigured(data.envPasswordConfigured);
+    }
+    if (typeof data.emailDeliveryConfigured === 'boolean') {
+      setEmailDeliveryConfigured(data.emailDeliveryConfigured);
+    }
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    setAuthNotice(null);
+    setAuthBusy(true);
     try {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
         credentials: 'include',
         body: JSON.stringify({ password }),
       });
-      const data = (await res.json()) as {
-        authenticated?: boolean;
-        token?: string;
-        error?: string;
-      };
+      const data = await parseJsonSafe<AuthSessionPayload>(res);
+      if (!data) {
+        setBackendUnavailable(true);
+        setAuthError(BACKEND_MISSING_MESSAGE);
+        return;
+      }
+      applySessionFlags(data);
+      if (res.status === 409 && data.setupRequired) {
+        setAuthView('setup');
+        setAuthError(data.error || 'Complete initial admin setup first.');
+        return;
+      }
       if (!res.ok || !data.authenticated) {
         setAuthError(data.error || 'Incorrect password.');
         return;
       }
-      if (data.token) {
-        sessionStorage.setItem(TOKEN_STORAGE_KEY, data.token);
-      }
+      authTokenRef.current = data.token || null;
       setAuthenticated(true);
       setPassword('');
     } catch {
       setAuthError('Unable to reach server. Please try again.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleInitialSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthNotice(null);
+    if (newPassword.length < 8) {
+      setAuthError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setAuthError('Passwords do not match.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/setup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        credentials: 'include',
+        body: JSON.stringify({ newPassword }),
+      });
+      const data = await parseJsonSafe<AuthSessionPayload>(res);
+      if (!data) {
+        setBackendUnavailable(true);
+        setAuthError(BACKEND_MISSING_MESSAGE);
+        return;
+      }
+      applySessionFlags(data);
+      if (!res.ok || !data.authenticated) {
+        setAuthError(data.error || 'Could not save admin password.');
+        if (res.status === 403) {
+          setAuthView('login');
+        }
+        return;
+      }
+      authTokenRef.current = data.token || null;
+      setAuthenticated(true);
+      setNewPassword('');
+      setConfirmPassword('');
+    } catch {
+      setAuthError('Unable to reach server. Please try again.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleRequestReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthNotice(null);
+    setAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/forgot-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        credentials: 'include',
+        body: JSON.stringify({ email: resetEmail.trim() }),
+      });
+      const data = await parseJsonSafe<AuthSessionPayload>(res);
+      if (!data) {
+        setBackendUnavailable(true);
+        setAuthError(BACKEND_MISSING_MESSAGE);
+        return;
+      }
+      if (!res.ok) {
+        setAuthError(data.error || 'Could not process reset request.');
+        return;
+      }
+      setAuthNotice(
+        data.message ||
+          'If this email matches the registered admin email, a 6-digit reset code has been sent.'
+      );
+      setAuthView('reset');
+    } catch {
+      setAuthError('Unable to reach server. Please try again.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleConfirmReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthNotice(null);
+    if (newPassword.length < 8) {
+      setAuthError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setAuthError('Passwords do not match.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/reset-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: resetEmail.trim(),
+          code: resetCode.trim(),
+          newPassword,
+        }),
+      });
+      const data = await parseJsonSafe<AuthSessionPayload>(res);
+      if (!data) {
+        setBackendUnavailable(true);
+        setAuthError(BACKEND_MISSING_MESSAGE);
+        return;
+      }
+      applySessionFlags(data);
+      if (!res.ok || !data.authenticated) {
+        setAuthError(data.error || 'Invalid reset code.');
+        return;
+      }
+      authTokenRef.current = data.token || null;
+      setAuthenticated(true);
+      setResetCode('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setAuthNotice(null);
+      setStatusMessage('Admin password updated successfully.');
+    } catch {
+      setAuthError('Unable to reach server. Please try again.');
+    } finally {
+      setAuthBusy(false);
     }
   };
 
   const handleLogout = async () => {
     try {
-      await fetch('/api/admin/logout', { method: 'POST', credentials: 'include' });
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        credentials: 'include',
+      });
     } catch {
       // ignore network cleanup failure
     }
-    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    authTokenRef.current = null;
     setAuthenticated(false);
+    setAuthView('login');
+    setAuthError(null);
+    setAuthNotice(null);
     setPending(null);
     setStatusMessage(null);
     setErrorMessage(null);
@@ -219,9 +447,9 @@ export function AdminPanelModal({
     xhr.open('POST', '/api/admin/upload', true);
     xhr.withCredentials = true;
 
-    const token = sessionStorage.getItem(TOKEN_STORAGE_KEY);
-    if (token) {
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    if (authTokenRef.current) {
+      xhr.setRequestHeader('Authorization', `Bearer ${authTokenRef.current}`);
     }
 
     xhr.upload.onprogress = (event) => {
@@ -281,7 +509,7 @@ export function AdminPanelModal({
     try {
       const res = await fetch(`/api/admin/media/${slot}`, {
         method: 'DELETE',
-        headers: getAuthHeader(),
+        headers: getAuthHeaders(),
         credentials: 'include',
       });
       const data = (await res.json()) as {
@@ -312,7 +540,7 @@ export function AdminPanelModal({
     try {
       const res = await fetch(`/api/admin/gallery/${id}`, {
         method: 'DELETE',
-        headers: getAuthHeader(),
+        headers: getAuthHeaders(),
         credentials: 'include',
       });
       const data = (await res.json()) as {
@@ -458,51 +686,328 @@ export function AdminPanelModal({
               Checking access...
             </div>
           ) : !authenticated ? (
-            <form onSubmit={handleLogin} className="mx-auto max-w-sm py-10">
+            <div className="mx-auto max-w-sm py-10">
               <div className="mb-6">
                 <BrandLogo logo={manifest.slots.logo} />
               </div>
-              <p className="text-xs font-medium tracking-[0.2em] text-blue-300 uppercase">
-                Protected Access
-              </p>
-              <h3 className="mt-2 font-display text-3xl font-medium text-white">
-                Admin Sign In
-              </h3>
-              <p className="mt-2 text-xs leading-relaxed text-slate-400">
-                Only admin can upload, replace, or delete photos and videos (JPG, PNG, WEBP, MP4 — max 30 MB).
-              </p>
 
-              <div className="mt-6">
-                <label
-                  htmlFor="admin-password"
-                  className="block text-xs font-medium tracking-[0.14em] text-slate-300 uppercase"
-                >
-                  Password
-                </label>
-                <input
-                  id="admin-password"
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter admin password"
-                  className="mt-2 w-full border-b border-slate-300/25 bg-transparent py-3 text-base text-white placeholder:text-slate-500 focus:border-blue-400 focus:outline-none"
-                />
-              </div>
+              {authView === 'setup' && (
+                <form onSubmit={handleInitialSetup}>
+                  <p className="text-xs font-medium tracking-[0.2em] text-blue-300 uppercase">
+                    First-Time Setup
+                  </p>
+                  <h3 className="mt-2 font-display text-3xl font-medium text-white">
+                    Set Admin Password
+                  </h3>
+                  <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                    No <span className="text-slate-200">ADMIN_PASSWORD</span> environment variable is set yet. Create your initial admin password (minimum 8 characters), or set <span className="text-slate-200">ADMIN_PASSWORD</span> in Vercel Environment Variables.
+                  </p>
 
-              {authError && (
-                <p role="alert" className="mt-4 text-sm text-rose-300">
-                  {authError}
-                </p>
+                  <div className="mt-6">
+                    <label
+                      htmlFor="admin-setup-password"
+                      className="block text-xs font-medium tracking-[0.14em] text-slate-300 uppercase"
+                    >
+                      New Admin Password
+                    </label>
+                    <input
+                      id="admin-setup-password"
+                      type="password"
+                      required
+                      minLength={8}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="At least 8 characters"
+                      className="mt-2 w-full border-b border-slate-300/25 bg-transparent py-3 text-base text-white placeholder:text-slate-500 focus:border-blue-400 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="mt-5">
+                    <label
+                      htmlFor="admin-setup-confirm"
+                      className="block text-xs font-medium tracking-[0.14em] text-slate-300 uppercase"
+                    >
+                      Confirm Password
+                    </label>
+                    <input
+                      id="admin-setup-confirm"
+                      type="password"
+                      required
+                      minLength={8}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter password"
+                      className="mt-2 w-full border-b border-slate-300/25 bg-transparent py-3 text-base text-white placeholder:text-slate-500 focus:border-blue-400 focus:outline-none"
+                    />
+                  </div>
+
+                  {authError && (
+                    <p role="alert" className="mt-4 text-sm text-rose-300">
+                      {authError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="mt-7 inline-flex min-h-[48px] w-full items-center justify-center bg-blue-600 px-6 text-sm font-semibold text-white transition-colors hover:bg-blue-500 disabled:opacity-60"
+                  >
+                    {authBusy ? 'Saving...' : 'Save Password & Unlock'}
+                  </button>
+                </form>
               )}
 
-              <button
-                type="submit"
-                className="mt-7 inline-flex min-h-[48px] w-full items-center justify-center bg-blue-600 px-6 text-sm font-semibold text-white transition-colors hover:bg-blue-500"
-              >
-                Unlock Admin Panel
-              </button>
-            </form>
+              {authView === 'login' && (
+                <form onSubmit={handleLogin}>
+                  <p className="text-xs font-medium tracking-[0.2em] text-blue-300 uppercase">
+                    Protected Access
+                  </p>
+                  <h3 className="mt-2 font-display text-3xl font-medium text-white">
+                    Admin Sign In
+                  </h3>
+                  <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                    Only admin can upload, replace, or delete photos and videos (JPG, PNG, WEBP, MP4 — max 30 MB).
+                  </p>
+
+                  <div className="mt-6">
+                    <label
+                      htmlFor="admin-password"
+                      className="block text-xs font-medium tracking-[0.14em] text-slate-300 uppercase"
+                    >
+                      Password
+                    </label>
+                    <input
+                      id="admin-password"
+                      type="password"
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter admin password"
+                      className="mt-2 w-full border-b border-slate-300/25 bg-transparent py-3 text-base text-white placeholder:text-slate-500 focus:border-blue-400 focus:outline-none"
+                    />
+                  </div>
+
+                  {authError && (
+                    <p role="alert" className="mt-4 text-sm text-rose-300">
+                      {authError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={authBusy || backendUnavailable}
+                    className="mt-7 inline-flex min-h-[48px] w-full items-center justify-center bg-blue-600 px-6 text-sm font-semibold text-white transition-colors hover:bg-blue-500 disabled:opacity-60"
+                  >
+                    {authBusy ? 'Checking...' : 'Unlock Admin Panel'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthError(null);
+                      setAuthNotice(null);
+                      setAuthView('forgot');
+                    }}
+                    className="mt-4 w-full text-center text-xs font-medium text-blue-300 transition-colors hover:text-blue-200"
+                  >
+                    Forgot Password? (Admin Email Reset)
+                  </button>
+                </form>
+              )}
+
+              {authView === 'forgot' && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthError(null);
+                      setAuthNotice(null);
+                      setAuthView('login');
+                    }}
+                    className="mb-4 inline-flex items-center gap-1.5 text-xs text-slate-300 transition-colors hover:text-white"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Back to Sign In</span>
+                  </button>
+
+                  <p className="text-xs font-medium tracking-[0.2em] text-blue-300 uppercase">
+                    Admin Recovery
+                  </p>
+                  <h3 className="mt-2 font-display text-3xl font-medium text-white">
+                    Reset Password
+                  </h3>
+
+                  {envPasswordConfigured ? (
+                    <div className="mt-4 space-y-3 border border-blue-400/25 bg-blue-500/8 p-4 text-xs leading-relaxed text-slate-200">
+                      <p>
+                        Your admin password is managed directly by the{' '}
+                        <span className="font-semibold text-white">ADMIN_PASSWORD</span>{' '}
+                        environment variable.
+                      </p>
+                      <p className="text-slate-300">
+                        To change or reset it anytime without editing code: open your host settings (Vercel Project Settings → Environment Variables), update{' '}
+                        <span className="font-semibold text-white">ADMIN_PASSWORD</span>, and redeploy.
+                      </p>
+                    </div>
+                  ) : !emailDeliveryConfigured ? (
+                    <div className="mt-4 space-y-3 border border-slate-300/18 bg-[#071020] p-4 text-xs leading-relaxed text-slate-300">
+                      <p>
+                        Reset codes are restricted to the configured{' '}
+                        <span className="font-semibold text-white">ADMIN_EMAIL</span>{' '}
+                        address.
+                      </p>
+                      <p>
+                        To reset your password anytime without code changes, set{' '}
+                        <span className="font-semibold text-white">ADMIN_PASSWORD</span>{' '}
+                        in Vercel Environment Variables and redeploy. To enable emailed 6-digit reset codes, also configure{' '}
+                        <span className="font-semibold text-white">ADMIN_EMAIL</span> and{' '}
+                        <span className="font-semibold text-white">RESEND_API_KEY</span>{' '}
+                        on the server.
+                      </p>
+                    </div>
+                  ) : (
+                    <form onSubmit={handleRequestReset} className="mt-4">
+                      <p className="text-xs leading-relaxed text-slate-400">
+                        Enter the registered admin email address to receive a 6-digit verification code.
+                      </p>
+                      <div className="mt-5">
+                        <label
+                          htmlFor="admin-reset-email"
+                          className="block text-xs font-medium tracking-[0.14em] text-slate-300 uppercase"
+                        >
+                          Admin Email
+                        </label>
+                        <input
+                          id="admin-reset-email"
+                          type="email"
+                          required
+                          value={resetEmail}
+                          onChange={(e) => setResetEmail(e.target.value)}
+                          placeholder="Enter admin email"
+                          className="mt-2 w-full border-b border-slate-300/25 bg-transparent py-3 text-base text-white placeholder:text-slate-500 focus:border-blue-400 focus:outline-none"
+                        />
+                      </div>
+
+                      {authError && (
+                        <p role="alert" className="mt-4 text-sm text-rose-300">
+                          {authError}
+                        </p>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={authBusy}
+                        className="mt-6 inline-flex min-h-[48px] w-full items-center justify-center bg-blue-600 px-6 text-sm font-semibold text-white transition-colors hover:bg-blue-500 disabled:opacity-60"
+                      >
+                        {authBusy ? 'Sending Code...' : 'Send Reset Code'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+
+              {authView === 'reset' && (
+                <form onSubmit={handleConfirmReset}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthError(null);
+                      setAuthView('forgot');
+                    }}
+                    className="mb-4 inline-flex items-center gap-1.5 text-xs text-slate-300 transition-colors hover:text-white"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Back</span>
+                  </button>
+
+                  <p className="text-xs font-medium tracking-[0.2em] text-blue-300 uppercase">
+                    Verify Reset Code
+                  </p>
+                  <h3 className="mt-2 font-display text-3xl font-medium text-white">
+                    Create New Password
+                  </h3>
+
+                  {authNotice && (
+                    <p className="mt-3 border border-blue-400/25 bg-blue-500/8 px-3 py-2.5 text-xs text-blue-200">
+                      {authNotice}
+                    </p>
+                  )}
+
+                  <div className="mt-5">
+                    <label
+                      htmlFor="admin-reset-code"
+                      className="block text-xs font-medium tracking-[0.14em] text-slate-300 uppercase"
+                    >
+                      6-Digit Reset Code
+                    </label>
+                    <input
+                      id="admin-reset-code"
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]{6}"
+                      maxLength={6}
+                      required
+                      value={resetCode}
+                      onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="000000"
+                      className="mt-2 w-full border-b border-slate-300/25 bg-transparent py-3 text-base tracking-[0.3em] text-white placeholder:text-slate-500 focus:border-blue-400 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="mt-5">
+                    <label
+                      htmlFor="admin-reset-new-password"
+                      className="block text-xs font-medium tracking-[0.14em] text-slate-300 uppercase"
+                    >
+                      New Password
+                    </label>
+                    <input
+                      id="admin-reset-new-password"
+                      type="password"
+                      required
+                      minLength={8}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="At least 8 characters"
+                      className="mt-2 w-full border-b border-slate-300/25 bg-transparent py-3 text-base text-white placeholder:text-slate-500 focus:border-blue-400 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="mt-5">
+                    <label
+                      htmlFor="admin-reset-confirm-password"
+                      className="block text-xs font-medium tracking-[0.14em] text-slate-300 uppercase"
+                    >
+                      Confirm New Password
+                    </label>
+                    <input
+                      id="admin-reset-confirm-password"
+                      type="password"
+                      required
+                      minLength={8}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                      className="mt-2 w-full border-b border-slate-300/25 bg-transparent py-3 text-base text-white placeholder:text-slate-500 focus:border-blue-400 focus:outline-none"
+                    />
+                  </div>
+
+                  {authError && (
+                    <p role="alert" className="mt-4 text-sm text-rose-300">
+                      {authError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="mt-6 inline-flex min-h-[48px] w-full items-center justify-center bg-blue-600 px-6 text-sm font-semibold text-white transition-colors hover:bg-blue-500 disabled:opacity-60"
+                  >
+                    {authBusy ? 'Updating...' : 'Reset Password & Sign In'}
+                  </button>
+                </form>
+              )}
+            </div>
           ) : (
             <div className="space-y-6">
               <p className="text-xs text-slate-400">

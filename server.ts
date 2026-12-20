@@ -211,8 +211,8 @@ function safeRemoveUpload(assetUrl?: string): void {
     return;
   }
   const filename = path.basename(assetUrl);
-  const fullPath = path.join(UPLOADS_DIR, filename);
-  if (fullPath.startsWith(UPLOADS_DIR) && fs.existsSync(fullPath)) {
+  const fullPath = path.resolve(UPLOADS_DIR, filename);
+  if (fullPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(fullPath)) {
     try {
       fs.unlinkSync(fullPath);
     } catch {
@@ -221,17 +221,204 @@ function safeRemoveUpload(assetUrl?: string): void {
   }
 }
 
-// Server-side admin auth using timing-safe comparison and HMAC-signed session tokens
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD?.trim() || 'alexhospital115';
+// Server-side admin auth: ADMIN_PASSWORD env var always takes priority when configured.
+// If unset, supports one-time first-run password setup and admin-email-only reset stored as scrypt hash.
+const ADMIN_AUTH_PATH = path.join(DATA_DIR, 'admin-auth.json');
+const ENV_ADMIN_PASSWORD = process.env.ADMIN_PASSWORD?.trim() || '';
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL?.trim() || '').toLowerCase();
+const RESEND_API_KEY = process.env.RESEND_API_KEY?.trim() || '';
+const RESET_FROM_EMAIL = process.env.RESET_FROM_EMAIL?.trim() || 'onboarding@resend.dev';
 const SESSION_SECRET =
   process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const SESSION_COOKIE = 'alex_admin_session';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const RESET_OTP_TTL_MS = 10 * 60 * 1000;
+const RESET_MAX_ATTEMPTS = 5;
+const MIN_PASSWORD_LEN = 8;
+const MAX_PASSWORD_LEN = 128;
 
-const hashPassword = (input: string) =>
-  crypto.createHash('sha256').update(input).digest();
+interface StoredAdminAuth {
+  passwordHash: string; // scrypt: saltHex:derivedHex
+  updatedAt: string;
+}
 
-const adminPasswordHash = hashPassword(ADMIN_PASSWORD);
+interface PendingResetOtp {
+  codeHash: string; // scrypt: saltHex:derivedHex
+  expiresAt: number;
+  attempts: number;
+}
+
+let pendingResetOtp: PendingResetOtp | null = null;
+
+// Simple in-memory rate limiter for auth endpoints
+const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const bucket = rateLimitBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    rateLimitBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (bucket.count >= maxRequests) {
+    return false;
+  }
+  bucket.count += 1;
+  return true;
+}
+
+function getClientIp(req: express.Request): string {
+  return (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function createScryptHash(secret: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(secret, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyScryptHash(secret: string, stored: string): boolean {
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(secret, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function safeStringEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function readAdminAuth(): StoredAdminAuth | null {
+  try {
+    if (!fs.existsSync(ADMIN_AUTH_PATH)) return null;
+    const raw = fs.readFileSync(ADMIN_AUTH_PATH, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<StoredAdminAuth>;
+    if (typeof parsed.passwordHash === 'string' && parsed.passwordHash.includes(':')) {
+      return {
+        passwordHash: parsed.passwordHash,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeAdminAuth(passwordHash: string): void {
+  const tempPath = `${ADMIN_AUTH_PATH}.tmp`;
+  const payload: StoredAdminAuth = {
+    passwordHash,
+    updatedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  fs.renameSync(tempPath, ADMIN_AUTH_PATH);
+}
+
+function writeInitialAdminAuth(passwordHash: string): boolean {
+  const payload: StoredAdminAuth = {
+    passwordHash,
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    fs.writeFileSync(ADMIN_AUTH_PATH, JSON.stringify(payload, null, 2), {
+      encoding: 'utf-8',
+      mode: 0o600,
+      flag: 'wx',
+    });
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      return false;
+    }
+    throw err;
+  }
+}
+
+const envPasswordHash = ENV_ADMIN_PASSWORD ? createScryptHash(ENV_ADMIN_PASSWORD) : null;
+
+function isSetupRequired(): boolean {
+  return !envPasswordHash && !readAdminAuth();
+}
+
+function verifyAdminPassword(candidate: string): boolean {
+  if (envPasswordHash) {
+    return verifyScryptHash(candidate, envPasswordHash);
+  }
+  const stored = readAdminAuth();
+  if (!stored) return false;
+  return verifyScryptHash(candidate, stored.passwordHash);
+}
+
+function getAuthCapabilities() {
+  return {
+    setupRequired: isSetupRequired(),
+    envPasswordConfigured: Boolean(envPasswordHash),
+    adminEmailConfigured: Boolean(ADMIN_EMAIL),
+    emailDeliveryConfigured: Boolean(ADMIN_EMAIL && RESEND_API_KEY),
+  };
+}
+
+function isRequestHttps(req: express.Request): boolean {
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  if (typeof forwardedProto === 'string' && forwardedProto.split(',')[0].trim() === 'https') {
+    return true;
+  }
+  return Boolean(req.secure || IS_PROD);
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+  ];
+  if (isRequestHttps(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const parts = [`${SESSION_COOKIE}=`, 'Path=/', 'Max-Age=0', 'HttpOnly'];
+  if (isRequestHttps(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function isSameOriginOrCustomHeader(req: express.Request): boolean {
+  if (req.headers['x-requested-with'] === 'XMLHttpRequest') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  if (!origin || typeof origin !== 'string') {
+    return false;
+  }
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+  if (!host) return false;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
 
 function signSessionToken(): string {
   const payload = Buffer.from(
@@ -270,12 +457,13 @@ function verifySessionToken(token: string | undefined): boolean {
   }
 }
 
-function extractAdminToken(req: express.Request): string | undefined {
+function extractAdminAuth(req: express.Request): { token?: string; viaCookie: boolean } {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    return authHeader.slice(7).trim();
+    return { token: authHeader.slice(7).trim(), viaCookie: false };
   }
-  return req.cookies?.[SESSION_COOKIE] as string | undefined;
+  const cookieToken = req.cookies?.[SESSION_COOKIE] as string | undefined;
+  return { token: cookieToken, viaCookie: Boolean(cookieToken) };
 }
 
 function requireAdmin(
@@ -283,7 +471,12 @@ function requireAdmin(
   res: express.Response,
   next: express.NextFunction
 ): void {
-  if (!verifySessionToken(extractAdminToken(req))) {
+  const { token, viaCookie } = extractAdminAuth(req);
+  if (viaCookie && req.method !== 'GET' && req.method !== 'HEAD' && !isSameOriginOrCustomHeader(req)) {
+    res.status(403).json({ error: 'Cross-origin request denied.' });
+    return;
+  }
+  if (!verifySessionToken(token)) {
     res.status(401).json({ error: 'Unauthorized. Please log in to Admin Panel.' });
     return;
   }
@@ -368,37 +561,214 @@ app.get('/api/media/events', (req, res) => {
 });
 
 // Admin auth endpoints
+app.post('/api/admin/setup', (req, res) => {
+  if (!isSameOriginOrCustomHeader(req)) {
+    res.status(403).json({ error: 'Cross-origin request denied.' });
+    return;
+  }
+  if (!checkRateLimit(`setup:${getClientIp(req)}`, 8, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many attempts. Please wait and try again.' });
+    return;
+  }
+  if (!isSetupRequired()) {
+    res.status(403).json({ error: 'Admin password is already configured.' });
+    return;
+  }
+
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (newPassword.length < MIN_PASSWORD_LEN || newPassword.length > MAX_PASSWORD_LEN) {
+    res.status(400).json({
+      error: `Password must be between ${MIN_PASSWORD_LEN} and ${MAX_PASSWORD_LEN} characters.`,
+    });
+    return;
+  }
+
+  const created = writeInitialAdminAuth(createScryptHash(newPassword));
+  if (!created) {
+    res.status(403).json({ error: 'Admin password is already configured.' });
+    return;
+  }
+  const token = signSessionToken();
+  setSessionCookie(req, res, token);
+  res.json({ authenticated: true, token, ...getAuthCapabilities() });
+});
+
 app.post('/api/admin/login', (req, res) => {
+  if (!isSameOriginOrCustomHeader(req)) {
+    res.status(403).json({ error: 'Cross-origin request denied.' });
+    return;
+  }
+  if (!checkRateLimit(`login:${getClientIp(req)}`, 10, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many login attempts. Please wait 15 minutes.' });
+    return;
+  }
+  if (isSetupRequired()) {
+    res.status(409).json({
+      error: 'Admin password has not been configured yet. Complete initial setup first.',
+      setupRequired: true,
+    });
+    return;
+  }
+
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (!password) {
     res.status(400).json({ error: 'Password is required.' });
     return;
   }
-  const incomingHash = hashPassword(password);
-  const match = crypto.timingSafeEqual(incomingHash, adminPasswordHash);
-  if (!match) {
+  if (!verifyAdminPassword(password)) {
     res.status(401).json({ error: 'Incorrect password.' });
     return;
   }
 
   const token = signSessionToken();
-  res.cookie(SESSION_COOKIE, token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    maxAge: SESSION_TTL_MS,
-    path: '/',
-  });
-  res.json({ authenticated: true, token });
+  setSessionCookie(req, res, token);
+  res.json({ authenticated: true, token, ...getAuthCapabilities() });
 });
 
-app.post('/api/admin/logout', (_req, res) => {
-  res.clearCookie(SESSION_COOKIE, { path: '/' });
+app.post('/api/admin/forgot-password', async (req, res) => {
+  if (!isSameOriginOrCustomHeader(req)) {
+    res.status(403).json({ error: 'Cross-origin request denied.' });
+    return;
+  }
+  if (!checkRateLimit(`forgot:${getClientIp(req)}`, 5, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many reset requests. Please wait 15 minutes.' });
+    return;
+  }
+  if (envPasswordHash) {
+    res.status(400).json({
+      error:
+        'Password is managed by the ADMIN_PASSWORD environment variable. Update ADMIN_PASSWORD in Vercel Settings → Environment Variables and redeploy.',
+    });
+    return;
+  }
+  if (!ADMIN_EMAIL || !RESEND_API_KEY) {
+    res.status(400).json({
+      error:
+        'Email password reset is not configured on this server. Set ADMIN_EMAIL and RESEND_API_KEY, or update ADMIN_PASSWORD in Vercel Environment Variables.',
+    });
+    return;
+  }
+
+  const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!rawEmail || !rawEmail.includes('@') || rawEmail.length > 254) {
+    res.status(400).json({ error: 'Please enter a valid admin email address.' });
+    return;
+  }
+
+  const genericMessage =
+    'If this email matches the registered admin email, a 6-digit reset code has been sent.';
+
+  if (!safeStringEqual(rawEmail, ADMIN_EMAIL)) {
+    res.json({ ok: true, message: genericMessage });
+    return;
+  }
+
+  const code = crypto.randomInt(100000, 999999).toString();
+  pendingResetOtp = {
+    codeHash: createScryptHash(code),
+    expiresAt: Date.now() + RESET_OTP_TTL_MS,
+    attempts: 0,
+  };
+
+  try {
+    const emailRes = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: RESET_FROM_EMAIL,
+        to: [ADMIN_EMAIL],
+        subject: 'Alex Multi-Speciality Hospital — Admin Password Reset Code',
+        text: `Your admin password reset code is: ${code}\n\nThis code expires in 10 minutes. If you did not request this reset, you can ignore this email.`,
+      }),
+    });
+    if (!emailRes.ok) {
+      pendingResetOtp = null;
+      res.status(502).json({ error: 'Could not send reset email. Please try again later.' });
+      return;
+    }
+  } catch {
+    pendingResetOtp = null;
+    res.status(502).json({ error: 'Could not reach email service. Please try again later.' });
+    return;
+  }
+
+  res.json({ ok: true, message: genericMessage });
+});
+
+app.post('/api/admin/reset-password', (req, res) => {
+  if (!isSameOriginOrCustomHeader(req)) {
+    res.status(403).json({ error: 'Cross-origin request denied.' });
+    return;
+  }
+  if (!checkRateLimit(`reset:${getClientIp(req)}`, 8, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many attempts. Please wait 15 minutes.' });
+    return;
+  }
+  if (envPasswordHash) {
+    res.status(403).json({
+      error:
+        'Password is managed by the ADMIN_PASSWORD environment variable. Update it in Vercel Environment Variables and redeploy.',
+    });
+    return;
+  }
+  if (!ADMIN_EMAIL || !pendingResetOtp) {
+    res.status(400).json({ error: 'No active reset request. Please request a new code.' });
+    return;
+  }
+
+  const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+  if (!/^\d{6}$/.test(code)) {
+    res.status(400).json({ error: 'Enter the 6-digit code sent to your admin email.' });
+    return;
+  }
+  if (newPassword.length < MIN_PASSWORD_LEN || newPassword.length > MAX_PASSWORD_LEN) {
+    res.status(400).json({
+      error: `New password must be between ${MIN_PASSWORD_LEN} and ${MAX_PASSWORD_LEN} characters.`,
+    });
+    return;
+  }
+  if (Date.now() > pendingResetOtp.expiresAt || pendingResetOtp.attempts >= RESET_MAX_ATTEMPTS) {
+    pendingResetOtp = null;
+    res.status(400).json({ error: 'Reset code expired. Please request a new code.' });
+    return;
+  }
+
+  const emailOk = safeStringEqual(rawEmail, ADMIN_EMAIL);
+  const codeOk = verifyScryptHash(code, pendingResetOtp.codeHash);
+  if (!emailOk || !codeOk) {
+    pendingResetOtp.attempts += 1;
+    if (pendingResetOtp.attempts >= RESET_MAX_ATTEMPTS) {
+      pendingResetOtp = null;
+    }
+    res.status(401).json({ error: 'Invalid email or reset code.' });
+    return;
+  }
+
+  pendingResetOtp = null;
+  writeAdminAuth(createScryptHash(newPassword));
+  const token = signSessionToken();
+  setSessionCookie(req, res, token);
+  res.json({ authenticated: true, token, ...getAuthCapabilities() });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  clearSessionCookie(req, res);
   res.json({ authenticated: false });
 });
 
 app.get('/api/admin/session', (req, res) => {
-  res.json({ authenticated: verifySessionToken(extractAdminToken(req)) });
+  const { token } = extractAdminAuth(req);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    authenticated: verifySessionToken(token),
+    ...getAuthCapabilities(),
+  });
 });
 
 // Upload or replace media for a single slot or append to gallery
